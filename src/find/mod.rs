@@ -431,15 +431,24 @@ fn process_dir(
             Ok(entry) => {
                 let mut matcher_io = matchers::MatcherIO::for_walk(deps, dir.as_ref(), config);
 
-                let new_dir = entry.path().parent().map(std::path::Path::to_path_buf);
-                if new_dir != current_dir {
-                    if let Some(dir) = current_dir.take() {
-                        matcher.finished_dir(dir.as_path(), &mut matcher_io);
+                // A starting point gets its own -execdir batch, even when
+                // it shares a working directory with its children (e.g. /).
+                let new_dir = if entry.depth() == 0 {
+                    None
+                } else {
+                    entry.path().parent()
+                };
+                if new_dir != current_dir.as_deref() {
+                    if current_dir.is_some() {
+                        matcher.finished_dir(&mut matcher_io);
                     }
-                    current_dir = new_dir;
+                    current_dir = new_dir.map(std::path::Path::to_path_buf);
                 }
 
                 matcher.matches(&entry, &mut matcher_io);
+                if entry.depth() == 0 {
+                    matcher.finished_dir(&mut matcher_io);
+                }
                 match matcher_io.exit_code() {
                     0 => {}
                     code => ret = code,
@@ -459,8 +468,8 @@ fn process_dir(
     }
 
     let mut matcher_io = matchers::MatcherIO::for_walk(deps, dir.as_ref(), config);
-    if let Some(dir) = current_dir.take() {
-        matcher.finished_dir(dir.as_path(), &mut matcher_io);
+    if current_dir.is_some() {
+        matcher.finished_dir(&mut matcher_io);
     }
     matcher.finished(&mut matcher_io);
     // This is implemented for exec +.
@@ -1105,7 +1114,7 @@ mod tests {
         assert_eq!(rc, 0);
         assert_eq!(
             deps.get_output_as_string(),
-            new_dir.path().to_string_lossy().to_string() + "\n"
+            format!("{}\n", new_dir.path().to_string_lossy())
         );
 
         // now do it the other way around, and nothing should be output
@@ -1361,7 +1370,7 @@ mod tests {
 
         for &x in &x_options {
             for &y in &y_options {
-                let arg = &format!("-newer{x}{y}").to_string();
+                let arg = &format!("-newer{x}{y}");
                 let deps = FakeDependencies::new();
                 let rc = find_main(
                     &[
@@ -1400,7 +1409,7 @@ mod tests {
     fn test_find_newer_xy_have_not_birthed_time_filesystem() {
         let y_options = ["a", "c", "m"];
         for &y in &y_options {
-            let arg = &format!("-newerB{y}").to_string();
+            let arg = &format!("-newerB{y}");
             let deps = FakeDependencies::new();
             let rc = find_main(
                 &[

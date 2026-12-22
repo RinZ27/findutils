@@ -194,6 +194,19 @@ fn xargs_max_lines() {
 }
 
 #[test]
+fn xargs_max_lines_l_value_must_be_attached() {
+    // `-l` only takes an attached value, so `echo` is the command here.
+    ucmd()
+        .args(&["-l", "echo"])
+        .pipe_in("ab cd\nef\n")
+        .succeeds()
+        .stdout_only("ab cd\nef\n");
+    // `-l=2` passes "=2" as the value, which is not a number. No input is
+    // piped in, since xargs exits before reading it.
+    ucmd().arg("-l=2").fails();
+}
+
+#[test]
 fn xargs_max_args_lines_conflict() {
     // -n2 is last, so it should be given priority.
     ucmd()
@@ -894,14 +907,21 @@ fn xargs_zero_lines() {
 
 #[test]
 fn xargs_replace() {
+    // Like GNU, an attached `=` is part of the replace string.
     ucmd()
         .args(&["-i={}", "echo", "{} bar"])
         .pipe_in("foo")
         .succeeds()
-        .stdout_contains("foo bar");
+        .stdout_only("{} bar\n");
 
     ucmd()
-        .args(&["-i=_", "echo", "_ bar"])
+        .args(&["-i={}", "echo", "={} bar"])
+        .pipe_in("foo")
+        .succeeds()
+        .stdout_only("foo bar\n");
+
+    ucmd()
+        .args(&["-i_", "echo", "_ bar"])
         .pipe_in("foo")
         .succeeds()
         .stdout_contains("foo bar");
@@ -913,7 +933,7 @@ fn xargs_replace() {
         .stdout_contains("foo foo bar");
 
     ucmd()
-        .args(&["-i=_", "echo", "_ _ bar"])
+        .args(&["-i_", "echo", "_ _ bar"])
         .pipe_in("foo")
         .succeeds()
         .stdout_contains("foo foo bar");
@@ -1266,4 +1286,51 @@ fn xargs_replace_unterminated_quote() {
         .fails_with_code(1)
         .stderr_contains("unmatched single quote")
         .no_stdout();
+}
+
+#[test]
+fn xargs_long_option_unique_prefix() {
+    // Like GNU getopt_long, a long option can be shortened to any unique prefix.
+    ucmd()
+        .args(&["--max-arg=1", "echo"])
+        .pipe_in("a b\n")
+        .succeeds()
+        .stdout_only("a\nb\n");
+    ucmd()
+        .args(&["--nu", "echo"])
+        .pipe_in("a b\0c\0")
+        .succeeds()
+        .stdout_only("a b c\n");
+    // The value of a shortened option is not mistaken for the command.
+    ucmd()
+        .args(&["--max-a", "1", "-ec", "echo"])
+        .pipe_in("a b c d\n")
+        .succeeds()
+        .stdout_only("a\nb\n");
+    // An ambiguous prefix is still an error.
+    ucmd()
+        .args(&["--max", "1", "echo"])
+        .fails_with_code(1)
+        .no_stdout()
+        .stderr_contains("unexpected argument '--max' found");
+}
+
+#[test]
+#[cfg(unix)]
+fn xargs_eof_seekable_stdin() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let mut tmp = tempfile::NamedTempFile::new().unwrap();
+    tmp.write_all(b"h1\nSTOP\nh2\nh3\n").unwrap();
+
+    let script = format!("{} -E STOP echo; cat", env!("CARGO_BIN_EXE_xargs"));
+    let output = Command::new("sh")
+        .args(["-c", &script])
+        .stdin(Stdio::from(std::fs::File::open(tmp.path()).unwrap()))
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "h1\nh2\nh3\n");
 }

@@ -40,7 +40,8 @@ use self::exec::{check_path_for_relative_entries, MultiExecMatcher, SingleExecMa
 use self::group::{GroupMatcher, NoGroupMatcher};
 use self::lname::LinkNameMatcher;
 use self::logical_matchers::{
-    AndMatcherBuilder, FalseMatcher, ListMatcherBuilder, NotMatcher, TrueMatcher,
+    nothing_before_operator_error, AndMatcherBuilder, FalseMatcher, ListMatcherBuilder, NotMatcher,
+    TrueMatcher,
 };
 use self::name::NameMatcher;
 use self::path::PathMatcher;
@@ -283,8 +284,9 @@ pub trait Matcher: 'static {
         false
     }
 
-    /// Notification that find is leaving a given directory.
-    fn finished_dir(&self, _finished_directory: &Path, _matcher_io: &mut MatcherIO) {}
+    /// Called after processing a starting point or a group of consecutive
+    /// entries with the same parent so `-execdir` can flush its pending batch.
+    fn finished_dir(&self, _matcher_io: &mut MatcherIO) {}
 
     /// Notification that find has finished processing all directories -
     /// allowing for any cleanup that isn't suitable for destructors (e.g.
@@ -305,8 +307,8 @@ impl Matcher for Box<dyn Matcher> {
         (**self).has_side_effects()
     }
 
-    fn finished_dir(&self, finished_directory: &Path, matcher_io: &mut MatcherIO) {
-        (**self).finished_dir(finished_directory, matcher_io);
+    fn finished_dir(&self, matcher_io: &mut MatcherIO) {
+        (**self).finished_dir(matcher_io);
     }
 
     fn finished(&self, matcher_io: &mut MatcherIO) {
@@ -516,7 +518,8 @@ fn get_or_create_file(path: &str) -> Result<Option<File>, Box<dyn Error>> {
         #[cfg(any(unix, windows))]
         return Ok(Some(handle.into()));
     }
-    Ok(Some(File::create(path)?))
+    let file = File::create(path).map_err(Into::into);
+    Ok(Some(name_file(path, file)?))
 }
 
 /// What a predicate or operator on the command line resolves to. The parser
@@ -705,6 +708,11 @@ fn binary_operator_error(err: &dyn Error, arg_index: usize) -> ParseError {
         .with_label("no expression before this operator")
 }
 
+/// The error for a binary operator at `args[index]` that directly follows `-a`.
+fn operator_after_and_error(args: &[&str], index: usize) -> ParseError {
+    binary_operator_error(&*nothing_before_operator_error(args[index]), index)
+}
+
 /// The error for a predicate at `args[index]` that is missing its argument.
 fn missing_argument_error(args: &[&str], index: usize) -> ParseError {
     ParseError::new(format!("missing argument to `{}'", args[index]))
@@ -755,6 +763,8 @@ fn build_matcher_tree(
     // multiple-character flags don't start with a double dash
     let mut i = arg_index;
     let mut invert_next_matcher = false;
+    // Whether the previous token was `-a`/`-and`, which still waits for its right operand.
+    let mut after_and = false;
     // Whether a token other than `-files0-from` came before, for GNU's error
     // on a `)` that starts the expression.
     let mut seen_expression_token = false;
@@ -1173,11 +1183,18 @@ fn build_matcher_tree(
                 top_level_matcher
                     .check_new_and_condition(args[i])
                     .map_err(|e| binary_operator_error(e.as_ref(), i))?;
+                if after_and {
+                    return Err(operator_after_and_error(args, i).into());
+                }
+                after_and = true;
                 None
             }
             Predicate::Or => {
                 if !are_more_expressions(args, i) {
                     return Err(missing_operand_error(args, i).into());
+                }
+                if after_and {
+                    return Err(operator_after_and_error(args, i).into());
                 }
                 top_level_matcher
                     .new_or_condition(args[i])
@@ -1187,6 +1204,9 @@ fn build_matcher_tree(
             Predicate::Comma => {
                 if !are_more_expressions(args, i) {
                     return Err(missing_operand_error(args, i).into());
+                }
+                if after_and {
+                    return Err(operator_after_and_error(args, i).into());
                 }
                 top_level_matcher
                     .new_list_condition()
@@ -1367,6 +1387,7 @@ fn build_matcher_tree(
             break;
         }
         if let Some(submatcher) = possible_submatcher {
+            after_and = false;
             if invert_next_matcher {
                 top_level_matcher.new_and_condition(NotMatcher::new(submatcher));
                 invert_next_matcher = false;
@@ -1573,6 +1594,22 @@ mod tests {
             assert!(e.to_string().contains("expected an expression"));
         } else {
             panic!("parsing argument list that ends with -or should fail");
+        }
+    }
+
+    #[test]
+    fn build_top_level_matcher_operator_after_and() {
+        for second in ["-a", "-and", "-o", "-or", ","] {
+            let mut config = Config::default();
+
+            let result = build_top_level_matcher(&["-true", "-a", second, "-true"], &mut config);
+            match result {
+                Err(e) => assert_eq!(
+                    e.to_string(),
+                    nothing_before_operator_error(second).to_string()
+                ),
+                Ok(_) => panic!("{second} right after -a should fail"),
+            }
         }
     }
 
@@ -2351,7 +2388,7 @@ mod tests {
         for &x in &x_options {
             for &y in &y_options {
                 let eq: (String, String) = (String::from(x), String::from(y));
-                let arg = parse_str_to_newer_args(&format!("-newer{x}{y}").to_string()).unwrap();
+                let arg = parse_str_to_newer_args(&format!("-newer{x}{y}")).unwrap();
                 assert_eq!(eq, arg);
             }
         }

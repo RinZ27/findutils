@@ -425,6 +425,17 @@ fn files0_pipe_basic() {
 }
 
 #[test]
+fn binary_operator_right_after_and_fails() {
+    ucmd()
+        .args(&["-true", "-a", "-o", "-true"])
+        .fails_with_code(1)
+        .no_stdout()
+        .stderr_contains(
+            "invalid expression; you have used a binary operator '-o' with nothing before it.",
+        );
+}
+
+#[test]
 fn files0_pipe_double_nul() {
     ucmd()
         .pipe_in(b"./test_data/simple\0\0./test_data/links" as &[u8])
@@ -533,6 +544,56 @@ fn files0_file_with_ok_is_allowed() {
         .succeeds()
         .no_stdout()
         .stderr_contains("< echo ... ./test_data/simple > ?");
+}
+
+#[test]
+#[cfg(unix)]
+fn execdir_starting_points() {
+    let command = common::test_helpers::path_to_testing_commandline();
+    let data = fs::canonicalize("test_data").unwrap();
+    let simple = data.join("simple");
+    for (path, directory, argument) in [
+        ("/", Path::new("/"), "/"),
+        ("///", Path::new("/"), "/"),
+        ("test_data/simple///", &data, "./simple/"),
+        ("test_data/simple/.", &simple, "./."),
+        ("test_data/simple/..", &simple, "./.."),
+    ] {
+        for end in ["+", ";"] {
+            ucmd()
+                .args(&[path, "-maxdepth", "0", "-execdir", &command, "-", "{}", end])
+                .succeeds()
+                .no_stderr()
+                .stdout_is(format!("cwd={}\nargs=\n{argument}\n", directory.display()));
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn execdir_batches_starting_point_separately_from_children() {
+    for (order, expected) in [
+        (&[][..], "./.\n./abbbc ./subdir\n"),
+        (&["-depth"][..], "./abbbc ./subdir\n./.\n"),
+    ] {
+        ucmd()
+            .args(&["test_data/simple/.", "-maxdepth", "1", "-sorted"])
+            .args(order)
+            .args(&["-execdir", "echo", "{}", "+"])
+            .succeeds()
+            .no_stderr()
+            .stdout_is(expected);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn execdir_root_failure_survives_quit() {
+    ucmd()
+        .args(&["/", "-maxdepth", "0"])
+        .args(&["-execdir", "false", "{}", "+", "-quit"])
+        .fails_with_code(1)
+        .no_output();
 }
 
 /// -execdir/-okdir chdir into the directory being scanned, so a relative $PATH
@@ -1439,7 +1500,7 @@ fn find_newermt_uses_local_time() {
             .succeeds();
         let mut names: Vec<_> = result.stdout_str().lines().collect();
         names.sort_unstable();
-        assert_eq!(names.join("\n") + "\n", expected, "TZ={tz}");
+        assert_eq!(format!("{}\n", names.join("\n")), expected, "TZ={tz}");
     }
 }
 
@@ -1659,6 +1720,34 @@ fn find_perm_plus_octal_is_rejected() {
         .args(&["-perm", "+0"])
         .fails()
         .stderr_contains("invalid mode '+0'");
+}
+
+#[cfg(unix)]
+#[test]
+fn find_perm_slash_zero_warns() {
+    // GNU find warns that `-perm /000` matches everything (and still does).
+    ucmd()
+        .args(&["test_data/simple", "-maxdepth", "0", "-perm", "/000"])
+        .succeeds()
+        .stdout_is("test_data/simple\n")
+        .stderr_contains(
+            "warning: you have specified a mode pattern /000 (which is equivalent to /000)",
+        );
+    // Symbolic modes that clear every bit are the same pattern: GNU find
+    // names the pattern as written.
+    for pattern in ["/a-rwx", "/u="] {
+        ucmd()
+            .args(&["test_data/simple", "-maxdepth", "0", "-perm", pattern])
+            .succeeds()
+            .stdout_is("test_data/simple\n")
+            .stderr_contains(format!(
+                "warning: you have specified a mode pattern {pattern} (which is equivalent to /000)"
+            ));
+    }
+    ucmd()
+        .args(&["test_data/simple", "-maxdepth", "0", "-perm", "/222"])
+        .succeeds()
+        .no_stderr();
 }
 
 #[cfg(unix)]
@@ -2116,6 +2205,24 @@ fn find_newer_missing_reference_names_it() {
             .stderr_contains("find: 'test_data/no_such_file': ");
         #[cfg(unix)]
         result.stderr_is("find: 'test_data/no_such_file': No such file or directory\n");
+    }
+}
+
+#[test]
+fn find_output_file_error_names_it() {
+    for action in [
+        &["-fprint"][..],
+        &["-fprint0"],
+        &["-fls"],
+        &["-fprintf", "%p\\n"],
+    ] {
+        let mut args = vec!["test_data/simple", action[0], "test_data/no_such_dir/out"];
+        args.extend_from_slice(&action[1..]);
+        ucmd()
+            .args(&args)
+            .fails_with_code(1)
+            .stderr_contains("find: test_data/no_such_dir/out: ")
+            .no_stdout();
     }
 }
 

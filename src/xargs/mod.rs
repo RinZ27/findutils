@@ -703,6 +703,13 @@ impl CommandBuilder<'_> {
 
 trait ArgumentReader {
     fn next(&mut self) -> io::Result<Option<Argument>>;
+
+    /// Number of bytes read from the underlying input but not yet consumed.
+    /// Only used on unix to seek stdin back when `-E` stops reading early.
+    #[cfg(unix)]
+    fn buffered_bytes(&self) -> usize {
+        0
+    }
 }
 
 /// Buffer chunk size for reading input arguments (8 KiB accommodates `/dev/kmsg` max record length and matches `BufReader`'s default).
@@ -799,6 +806,11 @@ impl<R> ArgumentReader for WhitespaceDelimitedArgumentReader<R>
 where
     R: Read,
 {
+    #[cfg(unix)]
+    fn buffered_bytes(&self) -> usize {
+        self.pending.len()
+    }
+
     fn next(&mut self) -> io::Result<Option<Argument>> {
         enum Escape {
             Slash,
@@ -963,6 +975,11 @@ impl EofArgumentReader {
 }
 
 impl ArgumentReader for EofArgumentReader {
+    #[cfg(unix)]
+    fn buffered_bytes(&self) -> usize {
+        self.reader.buffered_bytes()
+    }
+
     fn next(&mut self) -> io::Result<Option<Argument>> {
         Ok(if self.eof_found {
             None
@@ -1058,7 +1075,7 @@ impl InputProcessOptions {
 /// right after it.
 struct CommandBatchIter<'a> {
     builder_options: &'a CommandBuilderOptions,
-    args: Box<dyn ArgumentReader + Send>,
+    args: &'a mut (dyn ArgumentReader + Send),
     options: &'a InputProcessOptions,
     /// Taken when the input ends.
     current_builder: Option<CommandBuilder<'a>>,
@@ -1070,7 +1087,7 @@ struct CommandBatchIter<'a> {
 impl<'a> CommandBatchIter<'a> {
     fn new(
         builder_options: &'a CommandBuilderOptions,
-        args: Box<dyn ArgumentReader + Send>,
+        args: &'a mut (dyn ArgumentReader + Send),
         options: &'a InputProcessOptions,
     ) -> Result<Self, XargsError> {
         Ok(Self {
@@ -1209,7 +1226,7 @@ fn combine_results(
 
 fn process_input(
     builder_options: &CommandBuilderOptions,
-    args: Box<dyn ArgumentReader + Send>,
+    args: &mut (dyn ArgumentReader + Send),
     options: &InputProcessOptions,
 ) -> Result<CommandResult, XargsError> {
     let batches = CommandBatchIter::new(builder_options, args, options)?;
@@ -1512,6 +1529,21 @@ fn find_option(command: &clap::Command, is_option: impl Fn(&Arg) -> bool) -> Opt
         .find(|arg| is_option(arg))
 }
 
+/// Find the option of `command` whose long name is `name`, or, like GNU
+/// getopt_long, starts with `name` when no other long name does.
+fn find_long_option<'a>(command: &'a clap::Command, name: &str) -> Option<&'a Arg> {
+    if let Some(option) = find_option(command, |a| a.get_long() == Some(name)) {
+        return Some(option);
+    }
+    let mut prefixed = command
+        .get_arguments()
+        .filter(|arg| arg.get_long().is_some_and(|long| long.starts_with(name)));
+    match (prefixed.next(), prefixed.next()) {
+        (Some(option), None) => Some(option),
+        _ => None,
+    }
+}
+
 /// Whether `arg` needs a value (`Some(true)`), takes an optional one
 /// (`Some(false)`), or takes none (`None`). Its command must be built.
 fn value_required(arg: &Arg) -> Option<bool> {
@@ -1519,9 +1551,9 @@ fn value_required(arg: &Arg) -> Option<bool> {
     (range.max_values() > 0).then(|| range.min_values() > 0)
 }
 
-/// Rewrite `-eVALUE` to `-e=VALUE` for clap's `require_equals`.
-/// Stops at the command, like GNU getopt.
-fn attach_eof_short_equals(command: &clap::Command, args: &[&str]) -> Vec<String> {
+/// Rewrite attached values like `-eVALUE` to `-e=VALUE` for options with
+/// clap's `require_equals`. Stops at the command, like GNU getopt.
+fn attach_short_equals(command: &clap::Command, args: &[&str]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut rest = args.iter();
     if let Some(name) = rest.next() {
@@ -1536,8 +1568,7 @@ fn attach_eof_short_equals(command: &clap::Command, args: &[&str]) -> Vec<String
         if let Some(long) = arg.strip_prefix("--") {
             out.push(arg.to_owned());
             next_is_value = !long.contains('=')
-                && find_option(command, |a| a.get_long() == Some(long)).and_then(value_required)
-                    == Some(true);
+                && find_long_option(command, long).and_then(value_required) == Some(true);
         } else {
             // A cluster of short options, for example `-tn1` or `-tecd`.
             let cluster = &arg[1..];
@@ -1551,7 +1582,7 @@ fn attach_eof_short_equals(command: &clap::Command, args: &[&str]) -> Vec<String
                     None => continue,
                     Some(true) => next_is_value = value.is_empty(),
                     Some(false) => {
-                        if option.get_id() == options::EOF_E && !value.is_empty() {
+                        if option.is_require_equals_set() && !value.is_empty() {
                             rewritten = Some((&cluster[..i], c, value));
                         }
                     }
@@ -1582,6 +1613,7 @@ fn xargs_command() -> clap::Command {
     clap::Command::new("xargs")
         .version(crate_version!())
         .args_override_self(true)
+        .infer_long_args(true)
         .about("Run commands using arguments derived from standard input")
         .arg(
             Arg::new(options::COMMAND)
@@ -1644,6 +1676,7 @@ fn xargs_command() -> clap::Command {
                 // Without a value the option still needs an index to be ordered
                 // against -L, -n and -I.
                 .default_missing_value("1")
+                .require_equals(true)
                 .help(
                     "Equivalent to -L, but with a default value of 1 if max-lines \
                     is unspecified",
@@ -1746,7 +1779,7 @@ fn xargs_command() -> clap::Command {
 fn do_xargs(args: &[&str]) -> Result<CommandResult, XargsError> {
     let mut command = xargs_command();
     command.build();
-    let args = attach_eof_short_equals(&command, args);
+    let args = attach_short_equals(&command, args);
     let matches = command.try_get_matches_from(args);
 
     let matches = match matches {
@@ -1841,7 +1874,7 @@ fn do_xargs(args: &[&str]) -> Result<CommandResult, XargsError> {
 
     let result = process_input(
         &builder_options,
-        args,
+        &mut *args,
         &InputProcessOptions::new(
             options.exit_if_pass_char_limit,
             options.max_args,
@@ -1850,6 +1883,16 @@ fn do_xargs(args: &[&str]) -> Result<CommandResult, XargsError> {
             max_procs,
         ),
     )?;
+
+    #[cfg(unix)]
+    if options.arg_file.is_none() {
+        let pending = args.buffered_bytes();
+        if pending > 0 {
+            use nix::unistd::{lseek, Whence};
+            let _ = lseek(io::stdin(), -(pending as i64), Whence::SeekCur);
+        }
+    }
+
     Ok(result)
 }
 
@@ -1882,7 +1925,7 @@ mod tests {
     fn rewrite(args: &[&str]) -> Vec<String> {
         let mut command = xargs_command();
         command.build();
-        attach_eof_short_equals(&command, args)
+        attach_short_equals(&command, args)
     }
 
     #[test]
@@ -1898,12 +1941,16 @@ mod tests {
     }
 
     #[test]
-    fn attach_eof_short_equals_rewrites_attached_values() {
+    fn attach_short_equals_rewrites_attached_values() {
         assert_eq!(rewrite(&["xargs", "-ecd"]), ["xargs", "-e=cd"]);
         assert_eq!(rewrite(&["xargs", "-e=cd"]), ["xargs", "-e==cd"]);
         assert_eq!(rewrite(&["xargs", "-e-end"]), ["xargs", "-e=-end"]);
         assert_eq!(rewrite(&["xargs", "-tecd"]), ["xargs", "-t", "-e=cd"]);
         assert_eq!(rewrite(&["xargs", "-e"]), ["xargs", "-e"]);
+        assert_eq!(rewrite(&["xargs", "-i_"]), ["xargs", "-i=_"]);
+        assert_eq!(rewrite(&["xargs", "-i={}"]), ["xargs", "-i=={}"]);
+        assert_eq!(rewrite(&["xargs", "-ti_"]), ["xargs", "-t", "-i=_"]);
+        assert_eq!(rewrite(&["xargs", "-i"]), ["xargs", "-i"]);
         assert_eq!(rewrite(&["xargs", "-E", "-end"]), ["xargs", "-E", "-end"]);
         assert_eq!(rewrite(&["xargs", "--eof", "cd"]), ["xargs", "--eof", "cd"]);
         assert_eq!(rewrite(&["xargs", "-n", "-ecd"]), ["xargs", "-n", "-ecd"]);
@@ -1911,11 +1958,15 @@ mod tests {
             rewrite(&["xargs", "--arg-file", "-e-file"]),
             ["xargs", "--arg-file", "-e-file"]
         );
+        assert_eq!(
+            rewrite(&["xargs", "--arg-f", "-e-file"]),
+            ["xargs", "--arg-f", "-e-file"]
+        );
         assert_eq!(rewrite(&["xargs", "--", "-ecd"]), ["xargs", "--", "-ecd"]);
     }
 
     #[test]
-    fn attach_eof_short_equals_stops_at_the_command() {
+    fn attach_short_equals_stops_at_the_command() {
         assert_eq!(rewrite(&["xargs", "echo", "-en"]), ["xargs", "echo", "-en"]);
         assert_eq!(
             rewrite(&["xargs", "-t", "grep", "-efoo"]),
